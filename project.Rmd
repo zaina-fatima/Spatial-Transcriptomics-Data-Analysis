@@ -1,0 +1,349 @@
+---
+title: "Project Integrative"
+author: "Zainab Fatima"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Loading libraries
+```{r}
+library(BayesSpace)
+library(ComplexHeatmap)
+library(ggspavis)
+library(scater)
+library(scran)
+library(scrapper)
+library(SpatialExperiment)
+library(ggplot2)
+library(patchwork)
+```
+
+Loading the data 
+```{r}
+load("Breast_ST3.RData")
+speBreast
+```
+
+Exploring data
+```{r}
+dim(speBreast)                     # 1) genes x spots
+assayNames(speBreast)              # 2) assays
+head(rownames(speBreast))          # 3) gene ID type
+head(rowData(speBreast))           # 4) gene info
+head(colData(speBreast))           # 5) spot info
+colnames(colData(speBreast))
+table(speBreast$annotation)
+```
+
+```{r}
+coordinates <- as.data.frame(spatialCoords(speBreast))
+colnames(coordinates) <- c("x", "y")
+range(coordinates$x)               # 6) min/max x
+range(coordinates$y) 
+```
+
+#Visualise
+```{r}
+plotCoords(speBreast, point_size = 4)
+plotCoords(speBreast, annotate = "annotation", point_size = 4)
+```
+```{r}
+# top left spot (first row, first spot)
+top_row  <- coordinates$y == min(coordinates$y)
+top_left <- rownames(coordinates)[top_row & coordinates$x == min(coordinates$x[top_row])]
+speBreast$TopLeftSpot <- as.character(colnames(speBreast) == top_left)
+plotCoords(speBreast, annotate = "TopLeftSpot", point_size = 6, pal = c("grey", "red"))
+
+```
+
+```{r}
+# gene expression: VAMP7 if present, otherwise fall back to PERM1
+"VAMP7" %in% rowData(speBreast)$symbol
+gene <- if ("VAMP7" %in% rowData(speBreast)$symbol) "VAMP7" else "PERM1"
+ens  <- rownames(speBreast)[rowData(speBreast)$symbol == gene]
+
+plotCoords(speBreast, annotate = ens, point_size = 4) + ggtitle(gene)
+
+expr <- as.numeric(assay(speBreast, "counts")[ens, ])
+speBreast$maxGene <- as.character(expr == max(expr))
+plotCoords(speBreast, annotate = "maxGene", point_size = 4, pal = c("grey", "red"))
+colnames(speBreast)[expr == max(expr)]          # which spots have the max
+```
+
+#Quality Control
+```{r}
+speBreast <- speBreast[, speBreast$in_tissue == 1]
+dim(speBreast)
+
+is.mito <- grepl("^MT-", rowData(speBreast)$symbol)
+table(is.mito)
+speBreast <- addPerCellQC(speBreast, subsets = list(mito = is.mito))
+
+par(mfrow = c(1, 2))
+hist(speBreast$sum,      breaks = 50, xlab = "sum",      main = "UMIs per spot")
+hist(speBreast$detected, breaks = 50, xlab = "detected", main = "Genes per spot")
+par(mfrow = c(1, 1))
+
+# thresholds (adjust after looking at the histograms)
+speBreast$qc_lib_size <- speBreast$sum < 600
+speBreast$qc_detected <- speBreast$detected < 400
+sapply(colData(speBreast)[, c("qc_lib_size", "qc_detected")], table)
+```
+```{r}
+# violin plots with thresholds
+p1 <- plotObsQC(speBreast, plot_type = "violin", x_metric = "sum",
+                annotate = "qc_lib_size", point_size = 0.5) + xlab("Library size")
+p2 <- plotObsQC(speBreast, plot_type = "violin", x_metric = "detected",
+                annotate = "qc_detected", point_size = 0.5) + xlab("Detected genes")
+p1 | p2
+```
+```{r}
+# scatter with thresholds
+plotObsQC(speBreast, plot_type = "scatter", x_metric = "sum", y_metric = "detected",
+          x_threshold = 1500, y_threshold = 1000)
+```
+```{r}
+# violin by annotation (BEFORE removing spots)
+df <- as.data.frame(colData(speBreast))
+p3 <- ggplot(df, aes(annotation, sum)) + geom_violin() +
+  geom_jitter(size = 0.3, alpha = 0.4) + scale_y_log10() + theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+p4 <- ggplot(df, aes(annotation, detected)) + geom_violin() +
+  geom_jitter(size = 0.3, alpha = 0.4) + scale_y_log10() + theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+p3 | p4
+
+```
+```{r}
+# selected spots in space
+speBreast$discard <- speBreast$qc_lib_size | speBreast$qc_detected
+plotObsQC(speBreast, plot_type = "spot", annotate = "discard", point_size = 4)
+```
+
+```{r}
+# remove low-quality spots and empty genes
+speBreast <- speBreast[, !speBreast$discard]
+speBreast <- speBreast[rowSums(counts(speBreast)) > 0, ]
+dim(speBreast)
+
+```
+
+#Normalization 
+```{r}
+speBreast <- normalizeRnaCounts.se(speBreast)
+summary(sizeFactors(speBreast))
+hist(sizeFactors(speBreast), breaks = 50, main = "Histogram of size factors")
+assayNames(speBreast)
+```
+```{r}
+speBreast <- chooseRnaHvgs.se(
+  speBreast,
+  top = ceiling(0.1 * nrow(speBreast)),
+  more.var.args = list(use.min.width = TRUE))
+
+rd <- rowData(speBreast)
+plot(rd$means, rd$variances, xlab = "mean (logexpr)", ylab = "variance (logexpr)")
+o <- order(rd$means)
+lines(rd$means[o], rd$fitted[o], col = "dodgerblue")
+
+sel <- rownames(speBreast)[rd$hvg]
+length(sel)
+```
+```{r}
+set.seed(12345)
+speBreast <- runPca.se(speBreast, features = sel, number = 50)
+colnames(reducedDim(speBreast, "PCA")) <- paste0("PC", seq_len(ncol(reducedDim(speBreast, "PCA"))))
+speBreast <- runUmap.se(speBreast, reddim.type = "PCA")
+reducedDimNames(speBreast)
+
+plotDimRed(speBreast, plot_type = "PCA")
+plotReducedDim(speBreast, dimred = "PCA", ncomponents = 4)
+```
+
+```{r}
+pcs <- reducedDim(speBreast, "PCA")[, 1:4]
+lapply(colnames(pcs), \(.) {
+  speBreast[[.]] <- pcs[, .]
+  plotCoords(speBreast, annotate = .)
+}) |>
+  wrap_plots(nrow = 1) & coord_equal() &
+  geom_point(shape = 20, stroke = 0, size = 2) &
+  scale_color_gradientn(colors = hcl.colors(25, "spectral", rev = TRUE), n.breaks = 3) &
+  theme_void() & theme(
+    plot.title = element_text(hjust = 0.5),
+    legend.key.width = unit(0.2, "lines"),
+    legend.key.height = unit(0.8, "lines"))
+```
+```{r}
+plotDimRed(speBreast, plot_type = "UMAP")
+plotDimRed(speBreast, plot_type = "UMAP", annotate = "annotation", point_size = 4)
+
+```
+
+```{r}
+set.seed(12345)
+q <- length(unique(speBreast$annotation))     # number of clusters = number of annotation groups
+q
+
+.spe <- spatialPreprocess(speBreast, skip.PCA = TRUE)
+.spe <- spatialCluster(.spe, nrep = 1000, burn.in = 100, q = q, d = 20)
+
+speBreast$BayesSpace <- factor(.spe$spatial.cluster)
+table(speBreast$BayesSpace)
+
+plotCoords(speBreast, annotate = "annotation") +
+  plotCoords(speBreast, annotate = "BayesSpace") +
+  plot_layout() &
+  theme(legend.key.size = unit(0, "lines")) &
+  scale_color_manual(values = unname(pals::trubetskoy()))
+```
+BayesSpace recovers the stroma and blood vessel regions well, and cluster 1 is mostly tumor. Tumor spots are spread over several clusters (only 44% fall in cluster 1), which suggests transcriptional heterogeneity within the tumor. CAF and necrosis are not separated, since they share cluster 2.
+
+Hypothesis idea (based on that tumor split): "Tumor spots are transcriptionally heterogeneous, and the tumor spots that fall in the stroma-like clusters (2 and 3) show higher expression of EMT / CAF-like genes than tumor spots in cluster 1." It's testable with the markers below.
+
+```{r}
+table(speBreast$annotation, speBreast$BayesSpace)
+```
+
+```{r}
+summary(speBreast$sum)
+summary(speBreast$detected)
+quantile(speBreast$sum, c(0.01, 0.05, 0.1))
+quantile(speBreast$detected, c(0.01, 0.05, 0.1))
+```
+
+```{r}
+markers <- findMarkers(logcounts(speBreast), groups = speBreast$BayesSpace,
+                       test.type = "wilcox", direction = "up")
+
+# top 10 markers for each cluster, with gene symbols
+for (cl in names(markers)) {
+  top <- markers[[cl]][1:10, ]
+  top$symbol <- rowData(speBreast)[rownames(top), "symbol"]
+  cat("\nCluster", cl, "\n")
+  print(top[, c("symbol", "p.value", "FDR")])
+}
+```
+
+QC thresholds
+```{r}
+speBreast$qc_lib_size <- speBreast$sum < 1500
+speBreast$qc_detected <- speBreast$detected < 1000
+speBreast$discard <- speBreast$qc_lib_size | speBreast$qc_detected
+
+
+table(speBreast$discard)
+table(speBreast$annotation, speBreast$discard)
+```
+
+```{r}
+# genes that represent each domain
+genes <- c("KRT23", "TACSTD2", "TOP2A", "PEG10", "COL1A1", "DCN", "S100A9")
+for (g in genes) {
+  ens <- rownames(speBreast)[rowData(speBreast)$symbol == g]
+  print(plotCoords(speBreast, annotate = ens, assay_name = "logcounts", point_size = 3) +
+          ggtitle(g))
+}
+
+# heatmap of mean expression per cluster
+genes <- c("KRT23","TACSTD2","MAL2","COL1A1","COL3A1","SPARC","DCN","HLA-DRA",
+           "TOP2A","PEG10","S100A9","LCN2")
+ens <- rownames(speBreast)[match(genes, rowData(speBreast)$symbol)]
+mat <- sapply(levels(speBreast$BayesSpace), function(k)
+  rowMeans(logcounts(speBreast)[ens, speBreast$BayesSpace == k]))
+rownames(mat) <- genes
+Heatmap(t(scale(t(mat))), name = "z-score", cluster_columns = FALSE,
+        column_title = "BayesSpace cluster")
+```
+QC check removing 
+```{r}
+# Option A (recommended): remove only low-quality spots that are not necrosis
+speBreast$discard <- (speBreast$qc_lib_size | speBreast$qc_detected) &
+                     speBreast$annotation != "necrosis"
+table(speBreast$discard)
+
+speBreast <- speBreast[, !speBreast$discard]
+speBreast <- speBreast[rowSums(counts(speBreast)) > 0, ]
+dim(speBreast)
+```
+
+```{r}
+table(speBreast$annotation[speBreast$BayesSpace == "4"])
+
+ens <- rownames(speBreast)[rowData(speBreast)$symbol == "TOP2A"]
+tapply(logcounts(speBreast)[ens, ], speBreast$annotation, mean)
+```
+
+```{r}
+core <- "1"; prolif <- "4"; interface <- c("2", "3")   # check these after the rerun
+
+tum <- speBreast[, speBreast$annotation == "tumor"]
+tum$group <- ifelse(tum$BayesSpace %in% core, "core",
+              ifelse(tum$BayesSpace %in% prolif, "proliferative", "interface"))
+table(tum$group)
+
+sig <- function(genes) {
+  ens <- rownames(tum)[match(genes, rowData(tum)$symbol)]
+  colMeans(logcounts(tum)[ens, , drop = FALSE])
+}
+tum$CAF_score    <- sig(c("COL1A1", "COL1A2", "COL3A1", "SPARC", "DCN"))
+tum$prolif_score <- sig(c("TOP2A", "PEG10"))
+
+df <- as.data.frame(colData(tum))
+p1 <- ggplot(df, aes(group, CAF_score)) + geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 1) + theme_bw()
+p2 <- ggplot(df, aes(group, prolif_score)) + geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, size = 1) + theme_bw()
+p1 | p2
+
+kruskal.test(CAF_score ~ group, data = df)
+pairwise.wilcox.test(df$CAF_score, df$group)
+kruskal.test(prolif_score ~ group, data = df)
+pairwise.wilcox.test(df$prolif_score, df$group)
+```
+```{r}
+table(tum$group)
+aggregate(cbind(CAF_score, prolif_score) ~ group, data = df, FUN = median)
+kruskal.test(CAF_score ~ group, data = df)
+```
+
+```{r}
+if (!requireNamespace("nnSVG", quietly = TRUE)) BiocManager::install("nnSVG")
+library(nnSVG)
+
+spe_nn <- speBreast
+spe_nn <- filter_genes(spe_nn, filter_genes_ncounts = 3,
+                       filter_genes_pcspots = 0.5, filter_mito = FALSE)
+dim(spe_nn)
+
+set.seed(12345)
+spe_nn <- nnSVG(spe_nn, n_threads = 4)
+
+table(rowData(spe_nn)$padj <= 0.05)
+top <- rowData(spe_nn)[order(rowData(spe_nn)$rank)[1:15], ]
+top[, c("symbol", "LR_stat", "rank", "padj")]
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
